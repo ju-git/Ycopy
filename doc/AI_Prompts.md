@@ -1,9 +1,11 @@
 # Commands Used to Create the Program
 
-**Date:** November 17, 2026  
+**Dates:** November 17, 2026 (Prompts 1–12) and December 2, 2026 (Prompts 13–19)  
 **LLM:** Claude Sonnet 5.5 (Claude Code, desktop app)
 
-*Note: the prompts were written in French; they are translated here. The assistant could compile, run the tests and take screenshots of its own window, but not click with a real mouse, so some UI behaviour was only confirmed by the author. :-)*
+*Note: the prompts were written in French; they are translated here. In the first session the assistant could compile, run the tests and take screenshots of its own window, but not click with a real mouse, so some UI behaviour was only confirmed by the author. :-)*
+
+*In the second session (Prompts 13–19) the author asked the assistant not to compile and not to run the program, to give the useful commands instead, and to answer in concise French. Everything from Prompt 14 onward was therefore written without being compiled by the assistant: it must be checked with `cargo check --all-targets` / `cargo build --release`. Prompts that only unblocked the environment (connecting GitHub, installing Git, removing a blocking security hook, fixing a compile error) are not listed.*
 
 ---
 
@@ -132,3 +134,71 @@
 > In the list of files to process, add on each line an icon to delete the corresponding line.
 
 * **Result:** The file list is now a two-column list view instead of a plain list box: the path, then a "✕" mark.
+
+---
+
+## Prompt 13
+
+> Make the following changes:
+>
+> * Add an "options" button, which opens a side panel on the right, containing:
+>    * A checkbox "Limit copy rate"
+>    * If the checkbox is checked, a number input field and a drop-down list for the speed unit per second
+> * Change the interface, so that during the copy
+> * Add a history graph of the throughput, like the Windows 11 copy screen, under the progress bar.
+> * Check that the files are really copied in sequence. In use I thought I saw reading and writing on 2 files at the same time.
+
+* **Result:** *Options panel:* an "Options" button at the top right widens the window by 240 px to reveal the panel (a second click closes it). The checkbox shows, once checked, a digits-only field and a KB/s / MB/s / GB/s drop-down. The limit is read when the copy starts and these controls are disabled during a copy. *Engine:* `Job` gets a `rate_limit` (bytes per second); a pacer sleeps so that the throughput never exceeds it (time lost to a slow disk is not made up for), reads chunks of about 100 ms of data when limited so the speed stays smooth, and stays responsive to cancellation. *Graph:* new `graph.rs` keeps the whole history of the copy (neighbouring samples are merged when there are more than 540), drawn with double-buffered GDI into an `ExternCanvas` under the progress bar: filled area, line, grid and current speed. It appears at the first copy and the window grows by 100 px. All texts were added to the seven languages.
+* **Sequential copy:** checked by reading the engine, nothing was changed. A single thread handles one file at a time, in order. For a given file the source is read once and each chunk is written to destination 1 then destination 2, so three files are open at once by design. What the author saw is most likely the Windows write cache flushing the previous file while the next one is being read; forcing a flush after each file would remove it but slow the copy.
+* **Note:** the third bullet was cut off in the prompt ("…so that during the copy"). It was understood as showing the graph during the copy; the author later answered "fine as it is".
+* **Tests:** the author asked for compile tests afterwards: `cargo check` found a single error (`SetBkMode` expects an `i32` but the constant is a `u32`), fixed with a cast; the check then passed with no warnings. Nothing was run.
+
+---
+
+## Prompt 14
+
+> During the processing, add "Elapsed time" before Time remaining.
+
+* **Result:** The status bar now reads "Elapsed time | Time remaining | Speed" (GUI and command line). The `status.progress` text has three placeholders in the seven languages. Not compiled (the `cargo check` attempt was refused by the session's no-compile rule).
+
+---
+
+## Prompt 15
+
+> Change the default speed limit to 30 GB/s (limit inactive if the box is not checked).
+
+* **Result:** The field starts at 30 with GB/s selected. The limit only applies when the box is checked (that was already the case).
+
+---
+
+## Prompt 16
+
+> During the copy, plan to adapt the unit displayed on the graph and in the status bar.
+
+* **Result:** The unit now follows the speed: KB/s below 1 MiB/s, MB/s, then GB/s from 1 GiB/s (`format::scaled_rate` and `Translator::rate`, with a unit test). It is used by the graph label, the status bar, the final summary and the command-line output, in each language's own unit names.
+
+---
+
+## Prompt 17
+
+> Apply the following change: if not already done, pre-allocate the file size: before writing, set the final size of the file (SetLength in C#, SetFileInformationByHandle / SetEndOfFile in Win32 C++, or os.truncate in Python). This lets NTFS reserve contiguous clusters right away without updating the MFT each time the file is extended.
+
+* **Result:** It was not done yet. After creating both destination files and before the first write, the engine now calls `set_len` (which uses `SetFileInformationByHandle` on Windows) with the source size; the write cursor stays at 0. It is best effort: a file system that refuses it just gets the old behaviour. If the source turns out shorter than measured, the files are cut back to the bytes really written. Empty files are not pre-allocated, and partial files are still removed on error or cancellation.
+
+---
+
+## Prompt 18
+
+> Once the copy has started, replace the Go button with a "Cancel" button (which becomes Go! again at the end of the processing).
+>
+> When Cancel is clicked, a dialog box asks to confirm the cancellation.
+
+* **Result:** The button reads "Cancel" during a copy and "Go!" otherwise, and follows a language change. A click opens a Yes/No question; "No" lets the copy continue, "Yes" stops it at the next chunk, removes the partial files and shows "Cancelled". The button is disabled while the cancellation is under way, and "Yes" does nothing if the copy ended in the meantime. Closing the window still cancels without asking. The two new texts exist in the seven languages.
+
+---
+
+## Prompt 19
+
+> Update the documentation, notably the AI_Prompts files, to reflect the work done in this session. Do not list the prompts that only unblocked problems or corrected errors.
+
+* **Result:** This file, its French version and the `README.md` (new features, options, graph, cancel button, project layout, seven languages, limitations).

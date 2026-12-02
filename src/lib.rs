@@ -8,6 +8,7 @@
 pub mod cli;
 pub mod copier;
 pub mod format;
+pub mod graph;
 pub mod gui;
 pub mod i18n;
 pub mod platform;

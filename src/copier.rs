@@ -21,6 +21,47 @@ pub struct Job {
     pub files: Vec<PathBuf>,
     pub dest1: PathBuf,
     pub dest2: PathBuf,
+    /// Maximum source throughput in bytes per second (`None` = unlimited).
+    pub rate_limit: Option<u64>,
+}
+
+/// Paces a copy so that its throughput never exceeds a limit.
+struct Pacer {
+    /// Bytes per second; `None` = no limit.
+    limit: Option<u64>,
+    /// Earliest instant at which the next chunk may complete.
+    ready_at: Instant,
+}
+
+impl Pacer {
+    fn new(limit: Option<u64>) -> Self {
+        Pacer { limit: limit.filter(|&l| l > 0), ready_at: Instant::now() }
+    }
+
+    /// Size of the chunks to read: about 100 ms of data when limited (so the
+    /// throughput stays smooth), the whole buffer otherwise.
+    fn chunk_len(&self) -> usize {
+        match self.limit {
+            Some(limit) => ((limit / 10) as usize).clamp(4 * 1024, BUFFER_SIZE),
+            None => BUFFER_SIZE,
+        }
+    }
+
+    /// To call after `bytes` bytes were transferred: sleeps as long as needed
+    /// (stops early when cancelled). Time lost to a slow disk is not made up
+    /// for afterwards, so the limit is a real cap.
+    fn pace(&mut self, bytes: u64, cancel: &AtomicBool) {
+        let Some(limit) = self.limit else { return };
+        let cost = Duration::from_secs_f64(bytes as f64 / limit as f64);
+        self.ready_at = (self.ready_at + cost).max(Instant::now());
+        while !cancel.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            if now >= self.ready_at {
+                break;
+            }
+            std::thread::sleep((self.ready_at - now).min(Duration::from_millis(50)));
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -144,6 +185,8 @@ pub fn run(
     };
     let mut summary = Summary::default();
     let mut buffer = vec![0u8; BUFFER_SIZE];
+    let mut pacer = Pacer::new(job.rate_limit);
+    let chunk_len = pacer.chunk_len();
     let mut last_emit = Instant::now() - PROGRESS_INTERVAL;
 
     for (index, src) in job.files.iter().enumerate() {
@@ -154,13 +197,14 @@ pub fn run(
         progress.file_index = index;
         let done_before = progress.bytes_done;
 
-        let result = copy_one(src, &job.dest1, &job.dest2, &mut buffer, cancel, &mut |n| {
+        let result = copy_one(src, &job.dest1, &job.dest2, &mut buffer[..chunk_len], cancel, &mut |n| {
             progress.bytes_done += n;
             progress.elapsed = start.elapsed();
             if last_emit.elapsed() >= PROGRESS_INTERVAL {
                 last_emit = Instant::now();
                 observer(Event::Progress(progress));
             }
+            pacer.pace(n, cancel);
         });
 
         progress.elapsed = start.elapsed();
@@ -210,12 +254,24 @@ fn copy_one(
     }
 
     let mut input = File::open(src).map_err(|e| CopyError::io(src, e))?;
-    let modified = input.metadata().and_then(|m| m.modified()).ok();
+    let meta = input.metadata().ok();
+    let modified = meta.as_ref().and_then(|m| m.modified().ok());
+    let size = meta.as_ref().map_or(0, |m| m.len());
 
     let result = (|| {
         let mut out1 = File::create(&dst1).map_err(|e| CopyError::io(&dst1, e))?;
         let mut out2 = File::create(&dst2).map_err(|e| CopyError::io(&dst2, e))?;
 
+        // Reserve the final size up front so the file system can allocate
+        // contiguous clusters instead of extending the file (and updating its
+        // metadata) at every write. Best effort: some file systems or network
+        // shares refuse it, and the copy works without.
+        if size > 0 {
+            let _ = out1.set_len(size);
+            let _ = out2.set_len(size);
+        }
+
+        let mut written: u64 = 0;
         loop {
             let n = input.read(buffer).map_err(|e| CopyError::io(src, e))?;
             if n == 0 {
@@ -223,10 +279,18 @@ fn copy_one(
             }
             out1.write_all(&buffer[..n]).map_err(|e| CopyError::io(&dst1, e))?;
             out2.write_all(&buffer[..n]).map_err(|e| CopyError::io(&dst2, e))?;
+            written += n as u64;
             on_bytes(n as u64);
             if cancel.load(Ordering::Relaxed) {
                 return Err(CopyError::Cancelled);
             }
+        }
+
+        // The source may have shrunk since it was measured: never leave a
+        // reserved tail behind.
+        if written != size && size > 0 {
+            out1.set_len(written).map_err(|e| CopyError::io(&dst1, e))?;
+            out2.set_len(written).map_err(|e| CopyError::io(&dst2, e))?;
         }
 
         if let Some(t) = modified {
@@ -273,7 +337,7 @@ mod tests {
         let data: Vec<u8> = (0..BUFFER_SIZE * 2 + 123).map(|i| (i % 251) as u8).collect();
         fs::write(&src, &data).unwrap();
 
-        let job = Job { files: vec![src], dest1: root.join("d1"), dest2: root.join("d2") };
+        let job = Job { files: vec![src], dest1: root.join("d1"), dest2: root.join("d2"), rate_limit: None };
         let cancel = AtomicBool::new(false);
         let mut done = 0;
         let summary = run(&job, &cancel, &mut |e| {
@@ -297,7 +361,7 @@ mod tests {
         let src = root.join("a.txt");
         fs::write(&src, b"hello").unwrap();
 
-        let job = Job { files: vec![src.clone()], dest1: root.clone(), dest2: root.join("d2") };
+        let job = Job { files: vec![src.clone()], dest1: root.clone(), dest2: root.join("d2"), rate_limit: None };
         let cancel = AtomicBool::new(false);
         let summary = run(&job, &cancel, &mut |_| {}).unwrap();
 
@@ -317,6 +381,7 @@ mod tests {
             files: vec![root.join("nope.txt"), ok],
             dest1: root.join("d1"),
             dest2: root.join("d2"),
+            rate_limit: None,
         };
         let cancel = AtomicBool::new(false);
         let summary = run(&job, &cancel, &mut |_| {}).unwrap();
@@ -333,7 +398,7 @@ mod tests {
         let src = root.join("a.txt");
         fs::write(&src, b"data").unwrap();
 
-        let job = Job { files: vec![src], dest1: root.join("d1"), dest2: root.join("d2") };
+        let job = Job { files: vec![src], dest1: root.join("d1"), dest2: root.join("d2"), rate_limit: None };
         let cancel = AtomicBool::new(true);
         let summary = run(&job, &cancel, &mut |_| {}).unwrap();
 

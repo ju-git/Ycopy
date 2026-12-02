@@ -1,6 +1,13 @@
 # English (reference language: every other file must define the same keys)
 decimal_separator = .
 unit.rate = MB/s
+unit.kb = KB/s
+cancel = Cancel
+cancel.confirm = Cancel the copy in progress?
+unit.gb = GB/s
+options = Options
+options.limit = Limit copy rate
+graph.speed = Speed: {0}
 
 app.title = Ycopy
 drop.enabled = Files to copy: drop them here, or click to browse
@@ -12,7 +19,7 @@ dialog.files = Select the files to copy
 dialog.folder = Select a destination folder
 
 status.ready = Ready
-status.progress = Time remaining: {0}   |   Speed: {1}
+status.progress = Elapsed time: {0}   |   Time remaining: {1}   |   Speed: {2}
 status.done = Done: {0} file(s) copied in {1} ({2})
 status.partial = Finished with errors: {0} copied, {1} failed
 status.cancelled = Cancelled

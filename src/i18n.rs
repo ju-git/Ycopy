@@ -114,6 +114,12 @@ impl Translator {
         self.t("decimal_separator")
     }
 
+    /// Throughput with the most readable unit, e.g. `512,0 Ko/s`, `45,2 Mo/s`, `1,3 Go/s`.
+    pub fn rate(&self, bytes_per_sec: f64) -> String {
+        let (value, unit) = crate::format::scaled_rate(bytes_per_sec, self.decimal_separator());
+        format!("{value} {}", self.t(["unit.kb", "unit.rate", "unit.gb"][unit]))
+    }
+
     /// Human readable message for a copy error.
     pub fn copy_error(&self, e: &crate::copier::CopyError) -> String {
         use crate::copier::CopyError::*;

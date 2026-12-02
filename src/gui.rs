@@ -1,6 +1,6 @@
 //! Main dialog (native Win32 controls through `native-windows-gui`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +13,7 @@ use nwg::{Event, EventData, MousePressEvent};
 
 use crate::copier::{self, Job, Progress, Summary};
 use crate::format;
+use crate::graph::RateHistory;
 use crate::i18n::{Lang, Translator};
 
 /// `WS_EX_ACCEPTFILES`: lets a control receive files dropped from Explorer.
@@ -63,6 +64,22 @@ const DELETE_COLUMN: usize = 1;
 const DELETE_COLUMN_WIDTH: i32 = 34;
 const DELETE_MARK: &str = "\u{2715}";
 
+/// Width added to the window when the options panel (on the right) is open.
+const PANEL_WIDTH: i32 = 240;
+/// Left edge and width of the controls of the options panel.
+const PANEL_X: i32 = 586;
+const PANEL_CONTROL_WIDTH: i32 = 200;
+/// Index of each unit in the unit selector, and its factor in bytes.
+const UNIT_FACTORS: [u64; 3] = [1024, 1024 * 1024, 1024 * 1024 * 1024];
+const DEFAULT_UNIT: usize = 2;
+const DEFAULT_LIMIT: &str = "30";
+
+/// The throughput graph sits under the progress bar; the window grows by
+/// `GRAPH_EXTRA_HEIGHT` the first time it is needed.
+const GRAPH_Y: i32 = 400;
+const GRAPH_HEIGHT: i32 = 90;
+const GRAPH_EXTRA_HEIGHT: i32 = 100;
+
 #[derive(Default)]
 struct App {
     window: nwg::Window,
@@ -80,6 +97,11 @@ struct App {
     dest2_btn: nwg::Button,
     progress: nwg::ProgressBar,
     go: nwg::Button,
+    graph: nwg::ExternCanvas,
+    options_btn: nwg::Button,
+    limit_check: nwg::CheckBox,
+    limit_value: nwg::TextInput,
+    limit_unit: nwg::ComboBox<String>,
     status: nwg::StatusBar,
     lang_combo: nwg::ComboBox<String>,
     notice: nwg::Notice,
@@ -94,6 +116,11 @@ struct App {
     pending: RefCell<Vec<PathBuf>>,
     running: RefCell<Option<Running>>,
     failures: RefCell<Vec<String>>,
+    history: RefCell<RateHistory>,
+    panel_open: Cell<bool>,
+    graph_shown: Cell<bool>,
+    /// A cancellation was confirmed and the copy thread is stopping.
+    cancelling: Cell<bool>,
 }
 
 /// Opens the main window and runs the message loop until it is closed.
@@ -113,6 +140,16 @@ pub fn run(tr: Translator, dest1: Option<PathBuf>, dest2: Option<PathBuf>) {
 
     nwg::dispatch_thread_events();
     nwg::unbind_event_handler(&handler);
+}
+
+/// Text of the options button; the arrow shows where the panel is (or goes).
+fn options_text(tr: &Translator, open: bool) -> String {
+    format!("{} {}", tr.t("options"), if open { "\u{00AB}" } else { "\u{00BB}" })
+}
+
+/// Names of the rate units, in the order of [`UNIT_FACTORS`].
+fn unit_names(tr: &Translator) -> Vec<String> {
+    ["unit.kb", "unit.rate", "unit.gb"].iter().map(|k| tr.t(k).to_owned()).collect()
 }
 
 impl App {
@@ -228,6 +265,49 @@ impl App {
             .size((112, 32))
             .build(&mut app.go)
             .expect("go button");
+        nwg::ExternCanvas::builder()
+            .parent(Some(w))
+            .position((16, GRAPH_Y))
+            .size((542, GRAPH_HEIGHT))
+            .build(&mut app.graph)
+            .expect("graph");
+        app.graph.set_visible(false);
+
+        nwg::Button::builder()
+            .parent(w)
+            .text(&options_text(&tr, false))
+            .position((446, 16))
+            .size((112, 30))
+            .build(&mut app.options_btn)
+            .expect("options button");
+
+        // Options panel (right of the main area, revealed by the options button).
+        nwg::CheckBox::builder()
+            .parent(w)
+            .text(tr.t("options.limit"))
+            .position((PANEL_X, 90))
+            .size((PANEL_CONTROL_WIDTH, 24))
+            .build(&mut app.limit_check)
+            .expect("limit checkbox");
+        nwg::TextInput::builder()
+            .parent(w)
+            .text(DEFAULT_LIMIT)
+            .position((PANEL_X + 18, 122))
+            .size((90, 25))
+            .build(&mut app.limit_value)
+            .expect("limit value");
+        nwg::ComboBox::<String>::builder()
+            .parent(w)
+            .collection(unit_names(&tr))
+            .selected_index(Some(DEFAULT_UNIT))
+            .position((PANEL_X + 116, 122))
+            .size((84, 200))
+            .build(&mut app.limit_unit)
+            .expect("limit unit");
+        app.limit_check.set_visible(false);
+        app.limit_value.set_visible(false);
+        app.limit_unit.set_visible(false);
+
         nwg::StatusBar::builder().parent(w).text(tr.t("status.ready")).build(&mut app.status).expect("status bar");
         app.status.set_min_height(STATUS_BAR_HEIGHT);
         nwg::Notice::builder().parent(w).build(&mut app.notice).expect("notice");
@@ -274,8 +354,16 @@ impl App {
         self.window.set_text(&self.t("app.title"));
         self.dest1_label.set_text(&self.t("dest1.label"));
         self.dest2_label.set_text(&self.t("dest2.label"));
-        self.go.set_text(&self.t("go"));
+        self.go.set_text(&self.go_text());
         self.drop_label.set_text(&self.t("drop.enabled"));
+        self.limit_check.set_text(&self.t("options.limit"));
+        if let Some(tr) = self.tr.borrow().as_ref() {
+            self.options_btn.set_text(&options_text(tr, self.panel_open.get()));
+            let selected = self.limit_unit.selection();
+            self.limit_unit.set_collection(unit_names(tr));
+            self.limit_unit.set_selection(selected);
+        }
+        self.redraw_graph();
         self.files_dialog.set_title(&self.t("dialog.files"));
         self.folder_dialog.set_title(&self.t("dialog.folder"));
         self.render_status();
@@ -303,7 +391,7 @@ impl App {
             StatusView::Starting => "...".to_owned(),
             StatusView::Progress(p) => {
                 let eta = p.eta().map(format::duration).unwrap_or_else(|| "--".into());
-                self.t_f("status.progress", &[&eta, &self.rate_text(p.rate())])
+                self.t_f("status.progress", &[&format::duration(p.elapsed), &eta, &self.rate_text(p.rate())])
             }
             StatusView::Done { copied, elapsed, rate } => self.t_f(
                 "status.done",
@@ -320,7 +408,11 @@ impl App {
     fn on_event(&self, evt: Event, data: EventData, handle: nwg::ControlHandle) {
         match evt {
             Event::OnWindowClose if handle == self.window.handle => self.on_close(),
-            Event::OnButtonClick if handle == self.go.handle => self.start(),
+            Event::OnButtonClick if handle == self.go.handle => self.on_go_clicked(),
+            Event::OnButtonClick if handle == self.options_btn.handle => self.toggle_options(),
+            Event::OnButtonClick if handle == self.limit_check.handle => self.update_panel(),
+            Event::OnPaint if handle == self.graph.handle => self.paint_graph(),
+            Event::OnTextInput if handle == self.limit_value.handle => self.on_limit_text(),
             Event::OnButtonClick if handle == self.dest1_btn.handle => self.browse_folder(&self.dest1),
             Event::OnButtonClick if handle == self.dest2_btn.handle => self.browse_folder(&self.dest2),
             Event::OnTextInput => self.refresh_controls(),
@@ -361,13 +453,100 @@ impl App {
 
         // Everything is usable from the start; only "Go" waits for both destinations.
         self.list.set_enabled(!running);
-        self.go.set_enabled(ready && !running);
+        // "Go!" while idle; "Cancel" while copying (unusable once a cancellation is under way).
+        self.go.set_text(&self.go_text());
+        self.go.set_enabled(if running { !self.cancelling.get() } else { ready });
         for edit in [&self.dest1, &self.dest2] {
             edit.set_enabled(!running);
         }
         for button in [&self.dest1_btn, &self.dest2_btn] {
             button.set_enabled(!running);
         }
+        // The limit is read once, when the copy starts.
+        self.limit_check.set_enabled(!running);
+        self.limit_value.set_enabled(!running);
+        self.limit_unit.set_enabled(!running);
+    }
+
+    // ---- options panel and graph -----------------------------------------
+
+    /// Resizes the window by `(dw, dh)` pixels and re-places what is anchored to its edges.
+    fn resize_window_by(&self, dw: i32, dh: i32) {
+        let (w, h) = self.window.size();
+        self.window.set_size((w as i32 + dw).max(1) as u32, (h as i32 + dh).max(1) as u32);
+        if let Some((client_w, client_h)) = self.window.handle.hwnd().and_then(|h| crate::platform::client_size(h.cast())) {
+            self.lang_combo
+                .set_position(client_w - LANG_COMBO_WIDTH - 4, client_h - STATUS_BAR_HEIGHT as i32 + 1);
+        }
+        if let Some(h) = self.status.handle.hwnd() {
+            crate::platform::refit_status_bar(h.cast());
+        }
+    }
+
+    /// Opens or closes the options panel on the right of the window.
+    fn toggle_options(&self) {
+        let open = !self.panel_open.get();
+        self.panel_open.set(open);
+        self.resize_window_by(if open { PANEL_WIDTH } else { -PANEL_WIDTH }, 0);
+        if let Some(tr) = self.tr.borrow().as_ref() {
+            self.options_btn.set_text(&options_text(tr, open));
+        }
+        self.update_panel();
+    }
+
+    fn limit_enabled(&self) -> bool {
+        self.limit_check.check_state() == nwg::CheckBoxState::Checked
+    }
+
+    /// Shows the controls of the panel; the value and unit only when the limit is on.
+    fn update_panel(&self) {
+        let open = self.panel_open.get();
+        let limited = open && self.limit_enabled();
+        self.limit_check.set_visible(open);
+        self.limit_value.set_visible(limited);
+        self.limit_unit.set_visible(limited);
+    }
+
+    /// Keeps only digits in the limit field.
+    fn on_limit_text(&self) {
+        let text = self.limit_value.text();
+        let digits: String = text.chars().filter(char::is_ascii_digit).take(6).collect();
+        if digits != text {
+            self.limit_value.set_text(&digits);
+        }
+    }
+
+    /// The rate limit chosen in the panel, in bytes per second (`None` = unlimited).
+    fn rate_limit(&self) -> Option<u64> {
+        if !self.limit_enabled() {
+            return None;
+        }
+        let value: u64 = self.limit_value.text().trim().parse().ok()?;
+        let factor = UNIT_FACTORS[self.limit_unit.selection().unwrap_or(DEFAULT_UNIT).min(UNIT_FACTORS.len() - 1)];
+        (value > 0).then(|| value.saturating_mul(factor))
+    }
+
+    fn redraw_graph(&self) {
+        if let Some(h) = self.graph.handle.hwnd() {
+            crate::platform::invalidate(h.cast());
+        }
+    }
+
+    fn paint_graph(&self) {
+        let Some(hwnd) = self.graph.handle.hwnd() else { return };
+        let history = self.history.borrow();
+        let label = self.t_f("graph.speed", &[&self.rate_text(history.current())]);
+        crate::platform::paint_rate_graph(hwnd.cast(), history.samples(), history.scale_max(), &label);
+    }
+
+    /// Reveals the graph under the progress bar (the window grows the first time).
+    fn show_graph(&self) {
+        if !self.graph_shown.replace(true) {
+            self.resize_window_by(0, GRAPH_EXTRA_HEIGHT);
+            self.graph.set_visible(true);
+        }
+        self.history.borrow_mut().clear();
+        self.redraw_graph();
     }
 
     fn add_files(&self, paths: impl IntoIterator<Item = PathBuf>) {
@@ -431,6 +610,41 @@ impl App {
 
     // ---- copy ------------------------------------------------------------
 
+    fn go_text(&self) -> String {
+        self.t(if self.running.borrow().is_some() { "cancel" } else { "go" })
+    }
+
+    fn on_go_clicked(&self) {
+        if self.running.borrow().is_some() {
+            self.confirm_cancel();
+        } else {
+            self.start();
+        }
+    }
+
+    /// Asks for confirmation, then stops the copy (partial files are removed by the engine).
+    fn confirm_cancel(&self) {
+        // No `RefCell` borrow may be held here: the dialog runs a nested message
+        // loop, during which the copy can finish and update the state.
+        let choice = nwg::modal_message(
+            &self.window,
+            &nwg::MessageParams {
+                title: &self.t("app.title"),
+                content: &self.t("cancel.confirm"),
+                buttons: nwg::MessageButtons::YesNo,
+                icons: nwg::MessageIcons::Question,
+            },
+        );
+        if !matches!(choice, nwg::MessageChoice::Yes) {
+            return;
+        }
+        if let Some(running) = self.running.borrow().as_ref() {
+            running.shared.cancel.store(true, Ordering::Relaxed);
+            self.cancelling.set(true);
+        }
+        self.refresh_controls();
+    }
+
     fn start(&self) {
         if self.running.borrow().is_some() || !self.destinations_ready() || self.pending.borrow().is_empty() {
             return;
@@ -439,9 +653,12 @@ impl App {
             files: self.pending.borrow().clone(),
             dest1: PathBuf::from(self.dest1.text().trim()),
             dest2: PathBuf::from(self.dest2.text().trim()),
+            rate_limit: self.rate_limit(),
         };
         self.failures.borrow_mut().clear();
+        self.cancelling.set(false);
         self.progress.set_pos(0);
+        self.show_graph();
 
         let shared = Arc::new(Shared { queue: Mutex::new(Vec::new()), cancel: AtomicBool::new(false) });
         let worker_shared = Arc::clone(&shared);
@@ -494,6 +711,9 @@ impl App {
         if let Some(p) = last_progress {
             self.progress.set_pos((p.fraction() * PROGRESS_STEPS as f64) as u32);
             self.set_status(StatusView::Progress(p));
+            if self.history.borrow_mut().record(p.elapsed, p.bytes_done) {
+                self.redraw_graph();
+            }
         }
         if let Some(result) = finished {
             self.finish(result);
@@ -517,6 +737,7 @@ impl App {
             }
         }
         let failures = std::mem::take(&mut *self.failures.borrow_mut());
+        self.cancelling.set(false);
 
         match result {
             Ok(summary) => {
@@ -564,6 +785,6 @@ impl App {
     fn rate_text(&self, bytes_per_sec: f64) -> String {
         let tr = self.tr.borrow();
         let tr = tr.as_ref().expect("translator");
-        format!("{} {}", format::megabytes_per_second(bytes_per_sec, tr.decimal_separator()), tr.t("unit.rate"))
+        tr.rate(bytes_per_sec)
     }
 }

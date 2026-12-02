@@ -1,6 +1,13 @@
 # Українська
 decimal_separator = ,
 unit.rate = МБ/с
+unit.kb = КБ/с
+cancel = Скасувати
+cancel.confirm = Скасувати поточне копіювання?
+unit.gb = ГБ/с
+options = Параметри
+options.limit = Обмежити швидкість копіювання
+graph.speed = Швидкість: {0}
 
 app.title = Ycopy
 drop.enabled = Файли для копіювання: перетягніть їх сюди або клацніть, щоб вибрати
@@ -12,7 +19,7 @@ dialog.files = Виберіть файли для копіювання
 dialog.folder = Виберіть папку призначення
 
 status.ready = Готово
-status.progress = Залишилось: {0}   |   Швидкість: {1}
+status.progress = Минуло: {0}   |   Залишилось: {1}   |   Швидкість: {2}
 status.done = Готово: скопійовано файлів: {0}, за {1} ({2})
 status.partial = Завершено з помилками: скопійовано {0}, не вдалося {1}
 status.cancelled = Скасовано

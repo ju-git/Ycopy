@@ -77,21 +77,19 @@ pub fn run(args: Args, tr: &Translator) -> i32 {
         return fail(tr.f("cli.err.not_a_file", &[&bad.display().to_string()]));
     }
 
-    let job = Job { files: args.files, dest1, dest2 };
+    let job = Job { files: args.files, dest1, dest2, rate_limit: None };
     let cancel = AtomicBool::new(false);
-    let sep = tr.decimal_separator().to_owned();
-    let unit = tr.t("unit.rate").to_owned();
     let mut shown_width = 0;
 
     let result = copier::run(&job, &cancel, &mut |event| match event {
         Event::Progress(p) => {
             let eta = p.eta().map(format::duration).unwrap_or_else(|| "--".into());
-            let rate = format!("{} {unit}", format::megabytes_per_second(p.rate(), &sep));
+            let rate = tr.rate(p.rate());
             let pct = (p.fraction() * 100.0) as u32;
             let n = (p.file_index + 1).min(p.total_files);
             let line = tr.f(
                 "cli.progress",
-                &[&n.to_string(), &p.total_files.to_string(), &pct.to_string(), &tr.f("status.progress", &[&eta, &rate])],
+                &[&n.to_string(), &p.total_files.to_string(), &pct.to_string(), &tr.f("status.progress", &[&format::duration(p.elapsed), &eta, &rate])],
             );
             shown_width = shown_width.max(line.chars().count());
             eprint!("\r{line:<shown_width$}");
@@ -111,7 +109,7 @@ pub fn run(args: Args, tr: &Translator) -> i32 {
             1
         }
         Ok(s) => {
-            let rate = format!("{} {unit}", format::megabytes_per_second(s.rate(), &sep));
+            let rate = tr.rate(s.rate());
             if s.failed.is_empty() {
                 println!("{}", tr.f("status.done", &[&s.copied.to_string(), &format::duration(s.elapsed), &rate]));
                 0

@@ -1,6 +1,13 @@
 # Italiano
 decimal_separator = ,
 unit.rate = MB/s
+unit.kb = KB/s
+cancel = Annulla
+cancel.confirm = Annullare la copia in corso?
+unit.gb = GB/s
+options = Opzioni
+options.limit = Limita la velocità di copia
+graph.speed = Velocità: {0}
 
 app.title = Ycopy
 drop.enabled = File da copiare: trascinateli qui oppure fate clic per sfogliare
@@ -12,7 +19,7 @@ dialog.files = Selezionare i file da copiare
 dialog.folder = Selezionare una cartella di destinazione
 
 status.ready = Pronto
-status.progress = Tempo rimanente: {0}   |   Velocità: {1}
+status.progress = Tempo trascorso: {0}   |   Tempo rimanente: {1}   |   Velocità: {2}
 status.done = Completato: {0} file copiati in {1} ({2})
 status.partial = Terminato con errori: {0} copiati, {1} non riusciti
 status.cancelled = Annullato

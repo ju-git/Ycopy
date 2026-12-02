@@ -61,6 +61,141 @@ pub fn list_view_hit_test(hwnd: *mut std::ffi::c_void) -> Option<(usize, usize)>
     }
 }
 
+/// Asks a status bar to re-fit itself to its parent (after the parent was resized).
+pub fn refit_status_bar(hwnd: *mut std::ffi::c_void) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SIZE};
+    // SAFETY: plain Win32 call; an invalid HWND just makes it fail.
+    unsafe {
+        SendMessageW(hwnd, WM_SIZE, 0, 0);
+    }
+}
+
+/// Marks the whole client area of a window as needing a repaint.
+pub fn invalidate(hwnd: *mut std::ffi::c_void) {
+    // SAFETY: plain Win32 call; an invalid HWND just makes it fail.
+    unsafe {
+        windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+}
+
+/// Paints the throughput graph (filled area + line over a light grid, like the
+/// Windows copy dialog) into a canvas, in response to its paint event.
+/// `samples` are rates in bytes per second, `max` is the top of the vertical axis.
+pub fn paint_rate_graph(hwnd: *mut std::ffi::c_void, samples: &[f64], max: f64, label: &str) {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
+        DEFAULT_GUI_FONT, DeleteDC, DeleteObject, EndPaint, FillRect, FrameRect, GetStockObject, LineTo,
+        MoveToEx, NULL_PEN, PAINTSTRUCT, PS_SOLID, Polygon, Polyline, SRCCOPY, SelectObject, SetBkMode,
+        SetTextColor, TRANSPARENT, TextOutW,
+    };
+
+    const fn rgb(r: u32, g: u32, b: u32) -> u32 {
+        r | (g << 8) | (b << 16)
+    }
+    const BACKGROUND: u32 = rgb(255, 255, 255);
+    const GRID: u32 = rgb(232, 232, 232);
+    const BORDER: u32 = rgb(190, 190, 190);
+    const LINE: u32 = rgb(0, 120, 212);
+    const FILL: u32 = rgb(204, 228, 247);
+    const TEXT: u32 = rgb(60, 60, 60);
+
+    let Some((w, h)) = client_size(hwnd) else { return };
+    if w < 4 || h < 4 {
+        return;
+    }
+
+    // SAFETY: every GDI object created below is released before returning, and
+    // all pointers passed are valid for the duration of the calls.
+    unsafe {
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if hdc.is_null() {
+            return;
+        }
+        // Draw off-screen, then copy in one go: no flicker.
+        let mem = CreateCompatibleDC(hdc);
+        let bitmap = CreateCompatibleBitmap(hdc, w, h);
+        let old_bitmap = SelectObject(mem, bitmap);
+
+        let full = RECT { left: 0, top: 0, right: w, bottom: h };
+        let brush = CreateSolidBrush(BACKGROUND);
+        FillRect(mem, &full, brush);
+        DeleteObject(brush);
+
+        // Grid: 3 horizontal and 5 vertical lines.
+        let grid_pen = CreatePen(PS_SOLID, 1, GRID);
+        let old_pen = SelectObject(mem, grid_pen);
+        for i in 1..4 {
+            let y = h * i / 4;
+            MoveToEx(mem, 0, y, std::ptr::null_mut());
+            LineTo(mem, w, y);
+        }
+        for i in 1..6 {
+            let x = w * i / 6;
+            MoveToEx(mem, x, 0, std::ptr::null_mut());
+            LineTo(mem, x, h);
+        }
+
+        if !samples.is_empty() && max > 0.0 {
+            let top = 22; // room for the label
+            let plot_h = (h - 2 - top).max(1) as f64;
+            let n = samples.len();
+            let mut points: Vec<POINT> = samples
+                .iter()
+                .enumerate()
+                .map(|(i, &rate)| {
+                    let x = if n == 1 { 0 } else { (i as f64 * (w - 1) as f64 / (n - 1) as f64) as i32 };
+                    let y = (h - 2) - (rate / max * plot_h).clamp(0.0, plot_h) as i32;
+                    POINT { x, y }
+                })
+                .collect();
+            if n == 1 {
+                points.push(POINT { x: w - 1, y: points[0].y });
+            }
+
+            // Area under the curve.
+            let mut area = points.clone();
+            let last_x = area[area.len() - 1].x;
+            area.push(POINT { x: last_x, y: h - 1 });
+            area.push(POINT { x: area[0].x, y: h - 1 });
+            let fill = CreateSolidBrush(FILL);
+            let old_brush = SelectObject(mem, fill);
+            SelectObject(mem, GetStockObject(NULL_PEN));
+            Polygon(mem, area.as_ptr(), area.len() as i32);
+            SelectObject(mem, old_brush);
+            DeleteObject(fill);
+
+            // The curve itself.
+            let line_pen = CreatePen(PS_SOLID, 2, LINE);
+            SelectObject(mem, line_pen);
+            Polyline(mem, points.as_ptr(), points.len() as i32);
+            SelectObject(mem, old_pen);
+            DeleteObject(line_pen);
+        } else {
+            SelectObject(mem, old_pen);
+        }
+        DeleteObject(grid_pen);
+
+        // Border, then the label in the top-left corner.
+        let border = CreateSolidBrush(BORDER);
+        FrameRect(mem, &full, border);
+        DeleteObject(border);
+        let old_font = SelectObject(mem, GetStockObject(DEFAULT_GUI_FONT));
+        SetBkMode(mem, TRANSPARENT as i32);
+        SetTextColor(mem, TEXT);
+        let text: Vec<u16> = label.encode_utf16().collect();
+        TextOutW(mem, 8, 4, text.as_ptr(), text.len() as i32);
+        SelectObject(mem, old_font);
+
+        BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old_bitmap);
+        DeleteObject(bitmap);
+        DeleteDC(mem);
+        EndPaint(hwnd, &ps);
+    }
+}
+
 /// The user's locale name, e.g. `fr-FR`.
 pub fn user_locale() -> Option<String> {
     let mut buf = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH
